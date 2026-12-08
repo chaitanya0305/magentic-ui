@@ -163,3 +163,32 @@ def test_parsed_response_fields() -> None:
     """Lock the shape: any future field changes show up here first."""
     pr = ParsedResponse(thoughts="t", tool_call_blocks=[], answer=None)
     assert pr._fields == ("thoughts", "tool_call_blocks", "answer")
+
+
+class TestStringArguments:
+    """``arguments`` given as a JSON-encoded string (OpenAI wire format)."""
+
+    def test_json_string_arguments_decoded(self) -> None:
+        resp = (
+            '<tool_call>{"name": "bash", "arguments": '
+            '"{\\"command\\": \\"ls -la\\"}"}</tool_call>'
+        )
+        parsed = parse_response(resp)
+        assert _errors(parsed) == []
+        assert _calls(parsed) == [{"name": "bash", "arguments": {"command": "ls -la"}}]
+
+    def test_empty_or_null_arguments_treated_as_missing(self) -> None:
+        for raw in ('""', "null"):
+            resp = (
+                f'<tool_call>{{"name": "bash", "command": "ls", '
+                f'"arguments": {raw}}}</tool_call>'
+            )
+            assert _calls(parse_response(resp)) == [{"name": "bash", "command": "ls"}]
+
+    def test_non_object_arguments_is_block_error(self) -> None:
+        for raw in ('"not json"', "[1, 2]", '"[1, 2]"', "42"):
+            resp = f'<tool_call>{{"name": "bash", "arguments": {raw}}}</tool_call>'
+            parsed = parse_response(resp)
+            assert _calls(parsed) == []
+            errs = _errors(parsed)
+            assert len(errs) == 1 and "arguments" in errs[0], (raw, errs)

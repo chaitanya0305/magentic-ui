@@ -132,4 +132,31 @@ def _parse_one(text: str) -> dict[str, Any] | str:
             return f"invalid JSON and ast.literal_eval also failed: {e}"
     if not isinstance(value, dict):
         return f"expected object, got {type(value).__name__}"
-    return value  # type: ignore[no-any-return]
+    call: dict[str, Any] = value  # pyright: ignore[reportUnknownVariableType]
+    return _normalize_arguments(call)
+
+
+def _normalize_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
+    """Ensure ``call["arguments"]`` is a dict (or absent).
+
+    Models trained on OpenAI-style function calling often emit
+    ``"arguments"`` as a JSON-encoded *string*
+    (``{"name": "bash", "arguments": "{\"command\": \"ls\"}"}``).
+    Decode that form here so every consumer can rely on a mapping.
+    An empty string or ``null`` is treated as "no arguments" so the
+    agent's top-level-args fallback still applies. Anything else that
+    is not an object is reported as a parse error for this block.
+    """
+    if "arguments" not in call:
+        return call
+    args = call["arguments"]
+    if args is None or (isinstance(args, str) and not args.strip()):
+        return {k: v for k, v in call.items() if k != "arguments"}
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError as e:
+            return f"'arguments' is a string that is not valid JSON: {e}"
+    if not isinstance(args, dict):
+        return f"'arguments' must be an object, got {type(args).__name__}"
+    return {**call, "arguments": args}

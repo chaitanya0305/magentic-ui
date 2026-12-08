@@ -304,3 +304,56 @@ class TestParseErrorSurfacing:
         assert "Error parsing block 1" in user_msg
         assert "a" in user_msg
         assert "c" in user_msg
+
+
+class TestStringArgumentsEndToEnd:
+    """A JSON-string ``arguments`` value must not crash the run."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "policy",
+        [
+            ApprovalPolicy.AUTO_APPROVE,
+            ApprovalPolicy.REQUIRE_APPROVAL_UNTRUSTED,
+            ApprovalPolicy.REQUIRE_APPROVAL_ALL,
+        ],
+    )
+    async def test_string_arguments_execute(
+        self, tmp_path: Path, policy: ApprovalPolicy
+    ) -> None:
+        client = _mock_llm_client(
+            [
+                '<tool_call>{"name": "bash", "arguments": '
+                '"{\\"command\\": \\"echo hello-from-string-args\\"}"}</tool_call>',
+                "<answer>done</answer>",
+            ]
+        )
+        agent, sandbox = await _build_agent(tmp_path, client, approval_policy=policy)
+        try:
+            async for evt in agent.run_stream("test"):
+                if isinstance(evt, ApprovalRequest):
+                    assert evt.tool_args == {"command": "echo hello-from-string-args"}
+                    evt.respond("yes")
+        finally:
+            await sandbox.__aexit__(None, None, None)
+
+        assert "hello-from-string-args" in _last_user_response(client)
+
+    @pytest.mark.asyncio
+    async def test_non_object_arguments_fed_back(self, tmp_path: Path) -> None:
+        client = _mock_llm_client(
+            [
+                '<tool_call>{"name": "request_user_input", '
+                '"arguments": ["what now?"]}</tool_call>',
+                "<answer>done</answer>",
+            ]
+        )
+        agent, sandbox = await _build_agent(
+            tmp_path, client, approval_policy=ApprovalPolicy.REQUIRE_APPROVAL_UNTRUSTED
+        )
+        try:
+            _ = [evt async for evt in agent.run_stream("test")]
+        finally:
+            await sandbox.__aexit__(None, None, None)
+
+        assert "Error parsing block 0" in _last_user_response(client)
