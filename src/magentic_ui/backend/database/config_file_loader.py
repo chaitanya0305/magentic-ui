@@ -11,7 +11,7 @@ from __future__ import annotations
 import copy
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import yaml
 
@@ -54,8 +54,10 @@ def _replace_atomic_client_configs(
         target = merged.get(section)
         if not isinstance(overrides, dict) or not isinstance(target, dict):
             continue
-        for name, value in overrides.items():  # pyright: ignore[reportUnknownVariableType]
-            target[name] = copy.deepcopy(value)
+        section_overrides = cast(dict[str, Any], overrides)
+        section_target = cast(dict[str, Any], target)
+        for name, value in section_overrides.items():
+            section_target[name] = copy.deepcopy(value)
 
 
 def _merge_yaml_into_db(
