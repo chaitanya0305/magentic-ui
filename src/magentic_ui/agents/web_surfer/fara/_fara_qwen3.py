@@ -72,6 +72,20 @@ def _merge_chat_template_kwargs(
     return merged_extra_body
 
 
+class ToolCallParseError(ValueError):
+    """The model's response has no parseable ``<tool_call>`` block.
+
+    ``raw_response`` is the full model output. By the time this is raised
+    the response (and the user turn that produced it) are already in
+    ``chat_history``, so the harness must not resend that user turn and
+    should feed this error back on the next step.
+    """
+
+    def __init__(self, reason: str, raw_response: str) -> None:
+        super().__init__(reason)
+        self.raw_response = raw_response
+
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
@@ -488,25 +502,41 @@ class FaraQwen3Agent:
     # ------------------------------------------------------------------
 
     def _parse_thoughts_and_action(self, message: str) -> Tuple[str, dict[str, Any]]:
-        """Parse ``thoughts\\n<tool_call>\\n{json}\\n</tool_call>``."""
-        try:
-            parts = message.split("<tool_call>\n")
-            thoughts = parts[0].strip()
-            action_text = parts[1].split("\n</tool_call>")[0]
-            try:
-                action = json.loads(action_text)
-            except json.JSONDecodeError:
-                logger.warning(
-                    f"JSON parse failed, trying ast.literal_eval: {action_text}"
-                )
-                action = ast.literal_eval(action_text)
-            return thoughts, action
-        except Exception:
-            logger.error(
-                f"Error parsing thoughts and action: {message}",
-                exc_info=True,
+        """Parse ``thoughts\\n<tool_call>\\n{json}\\n</tool_call>``.
+
+        Whitespace around the tags is optional. Raises
+        :class:`ToolCallParseError` (carrying ``message``) when the response
+        has no usable tool call, so callers can show the model its own raw
+        output together with a readable reason.
+        """
+        open_tag, close_tag = "<tool_call>", "</tool_call>"
+        if open_tag not in message:
+            raise ToolCallParseError(
+                "Response did not contain a <tool_call> block", message
             )
-            raise
+        thoughts, _, rest = message.partition(open_tag)
+        action_text = rest.split(close_tag, 1)[0].strip()
+        action: Any
+        try:
+            action = json.loads(action_text)
+        except json.JSONDecodeError as json_err:
+            try:
+                action = ast.literal_eval(action_text)
+            except (ValueError, SyntaxError, MemoryError, RecursionError):
+                raise ToolCallParseError(
+                    f"Tool call is not valid JSON ({json_err})", message
+                ) from json_err
+        if not isinstance(action, dict):
+            raise ToolCallParseError(
+                f"Tool call must be a JSON object, got {type(action).__name__}",
+                message,
+            )
+        arguments = action.get("arguments")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        if not isinstance(arguments, dict):
+            raise ToolCallParseError(
+                "Tool call is missing an 'arguments' object", message
+            )
+        return thoughts.strip(), action  # pyright: ignore[reportUnknownVariableType]
 
     # ------------------------------------------------------------------
     # Coordinate scaling

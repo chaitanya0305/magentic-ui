@@ -22,7 +22,7 @@ import openai
 from loguru import logger
 
 from ._browser_env import PlaywrightBrowserEnvironment
-from ._fara_qwen3 import FaraQwen3Agent
+from ._fara_qwen3 import FaraQwen3Agent, ToolCallParseError
 from ._fara_qwen3_next import FaraQwen3NextAgent
 from ._state_io import message_from_dict, message_to_dict
 from ._types import ImageObj, LLMMessage, StreamUpdate
@@ -454,10 +454,15 @@ class FaraWebSurfer:
                     raise ValueError(error_msg)
 
             except Exception as e:
+                if isinstance(e, ToolCallParseError):
+                    # The model replied but the reply could not be parsed.
+                    # The reply and the user turn that produced it are
+                    # already in chat_history: don't resend that turn, and
+                    # make sure the model is told what went wrong.
+                    raw_response = e.raw_response
+                    self._pending_user_response = ""
                 error_str = str(e) or f"{type(e).__name__} (empty message)"
-                logger.error(
-                    f"Tool call error: {error_str} | Raw: {repr(raw_response)}"
-                )
+                logger.error("Tool call error: {} | Raw: {!r}", error_str, raw_response)
                 # A fatal model error (auth, quota, unreachable endpoint)
                 # can't be fixed by feeding it back and retrying, so stop
                 # immediately. Validation and other recoverable errors fall
