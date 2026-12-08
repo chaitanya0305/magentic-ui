@@ -38,6 +38,26 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return result
 
 
+# Sections whose children are complete model-client definitions. A client
+# named in the YAML replaces the stored one as a whole: deep-merging would
+# keep keys the user removed (``base_url``, ``api_key``, Azure settings),
+# so requests would keep going to the old endpoint with the old key.
+_ATOMIC_CLIENT_SECTIONS: tuple[str, ...] = ("model_client_configs", "eval")
+
+
+def _replace_atomic_client_configs(
+    merged: dict[str, Any], raw_yaml: dict[str, Any]
+) -> None:
+    """Overwrite each model-client entry named in *raw_yaml* verbatim."""
+    for section in _ATOMIC_CLIENT_SECTIONS:
+        overrides = raw_yaml.get(section)
+        target = merged.get(section)
+        if not isinstance(overrides, dict) or not isinstance(target, dict):
+            continue
+        for name, value in overrides.items():  # pyright: ignore[reportUnknownVariableType]
+            target[name] = copy.deepcopy(value)
+
+
 def _merge_yaml_into_db(
     db: DatabaseManager,
     *,
@@ -75,6 +95,7 @@ def _merge_yaml_into_db(
 
     # ── Merge YAML overrides into existing ──────────────────────────────
     merged = _deep_merge(existing, raw_yaml)  # pyright: ignore[reportUnknownArgumentType]
+    _replace_atomic_client_configs(merged, raw_yaml)
 
     # ── Determine onboarding_completed (honors agent_mode) ──────────────
     settings_row.onboarding_completed = is_onboarding_complete(merged)

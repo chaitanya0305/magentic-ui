@@ -249,3 +249,53 @@ class TestLoadConfigFile:
 
         assert load_config_file(db, config_path=yaml_path, user_id="user1") is False
         db.upsert.assert_not_called()
+
+
+class TestModelClientReplacedAsAWhole:
+    """A model client named in the YAML replaces the stored one entirely."""
+
+    def _saved_after(self, stored: dict[str, Any], raw: dict[str, Any]) -> dict:
+        existing = Settings(user_id="user1", config=stored)  # pyright: ignore[reportCallIssue]
+        db = _make_mock_db(existing)
+        assert _merge_yaml_into_db(db, raw_yaml=raw, user_id="user1") is True
+        return db.upsert.call_args[0][0].config
+
+    def test_removed_base_url_and_api_key_do_not_linger(self):
+        stored = {
+            "agent_mode": "omniagent_only",
+            "model_client_configs": {"orchestrator": SAMPLE_ROLE, "web_surfer": None},
+        }
+        new_role = {
+            "provider": "OpenAIChatCompletionClient",
+            "config": {"model": "gpt-4.1"},
+        }
+        saved = self._saved_after(
+            stored, _make_raw(model_client_configs={"orchestrator": new_role})
+        )
+        assert saved["model_client_configs"]["orchestrator"] == new_role
+        assert saved["agent_mode"] == "omniagent_only"
+
+    def test_switching_provider_drops_old_provider_keys(self):
+        azure = {
+            "provider": "AzureOpenAIChatCompletionClient",
+            "config": {
+                "model": "m",
+                "azure_endpoint": "https://x.openai.azure.com/",
+                "azure_deployment": "d",
+                "azure_ad_token_provider": {"config": {"scopes": ["s"]}},
+            },
+        }
+        stored = {"model_client_configs": {"orchestrator": azure, "web_surfer": azure}}
+        saved = self._saved_after(
+            stored, _make_raw(model_client_configs={"orchestrator": SAMPLE_ROLE})
+        )
+        assert saved["model_client_configs"]["orchestrator"] == SAMPLE_ROLE
+        # Roles not named in the YAML are still preserved.
+        assert saved["model_client_configs"]["web_surfer"] == azure
+
+    def test_eval_client_replaced_as_a_whole(self):
+        stored = {"eval": {"eval_client": SAMPLE_ROLE, "sim_user_client": SAMPLE_ROLE}}
+        judge = {"provider": "OpenAIChatCompletionClient", "config": {"model": "j"}}
+        saved = self._saved_after(stored, _make_raw(eval={"eval_client": judge}))
+        assert saved["eval"]["eval_client"] == judge
+        assert saved["eval"]["sim_user_client"] == SAMPLE_ROLE
