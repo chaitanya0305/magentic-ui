@@ -322,3 +322,117 @@ async def test_summarize_failure_falls_back_to_generic(tmp_path: Path) -> None:
     assert any(
         "previous `delegate_cua` call was interrupted" in c for c in user_contents
     )
+
+
+# ---------------------------------------------------------------------------
+# Batches that end early: calls that already ran must keep their results
+# ---------------------------------------------------------------------------
+
+_TWO_BASH_CALLS = (
+    '<tool_call>{"name": "bash", "arguments": {"command": "echo first-ran"}}</tool_call>\n'
+    '<tool_call>{"name": "bash", "arguments": {"command": "echo second-ran"}}</tool_call>'
+)
+
+
+async def _build_bash_agent(
+    workspace: Path,
+    client: MagicMock,
+    state_dir: Path,
+    approval_policy: ApprovalPolicy,
+) -> tuple[OmniAgent, NullSandbox]:
+    sandbox = NullSandbox(workspace=workspace)
+    await sandbox.__aenter__()
+    agent = OmniAgent(
+        client=client,
+        model="test-model",
+        host_workspace=workspace,
+        sandbox=sandbox,
+        approval_policy=approval_policy,
+        state_dir=state_dir,
+    )
+    return agent, sandbox
+
+
+def _next_turn_tool_response(client: MagicMock) -> str:
+    sent = client.chat.completions.stream.call_args.kwargs["messages"]
+    responses = [
+        m["content"]
+        for m in sent
+        if m["role"] == "user" and "<tool_response>" in m["content"]
+    ]
+    assert responses, "orphaned tool_call was not closed"
+    return responses[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume_from_disk", [False, True])
+async def test_denied_batch_keeps_results_of_calls_that_ran(
+    tmp_path: Path, resume_from_disk: bool
+) -> None:
+    """Call 1 is approved and runs, call 2 is denied. On the next turn the
+    model must see call 1's real output and the denial, not a claim that
+    both calls were interrupted with no output."""
+    from magentic_ui.types import ApprovalRequest
+
+    state_dir = tmp_path / "session"
+    workspace = tmp_path / "run"
+    workspace.mkdir()
+    client = _mock_llm_client([_TWO_BASH_CALLS, "<answer>ok</answer>"])
+    agent, sandbox = await _build_bash_agent(
+        workspace, client, state_dir, ApprovalPolicy.REQUIRE_APPROVAL_ALL
+    )
+    answers = iter(["yes", "no"])
+    try:
+        async for evt in agent.run_stream("run both"):
+            if isinstance(evt, ApprovalRequest):
+                evt.respond(next(answers))
+        if resume_from_disk:
+            agent, _ = await _build_bash_agent(
+                workspace, client, state_dir, ApprovalPolicy.REQUIRE_APPROVAL_ALL
+            )
+        async for _ in agent.run_stream("what happened?"):
+            pass
+    finally:
+        await sandbox.__aexit__(None, None, None)
+
+    response = _next_turn_tool_response(client)
+    assert "first-ran" in response
+    assert "The user denied the `bash` call" in response
+    assert "interrupted" not in response
+    assert response.count("<tool_response>") == 2
+
+
+@pytest.mark.asyncio
+async def test_stop_mid_batch_keeps_results_of_calls_that_ran(
+    tmp_path: Path,
+) -> None:
+    """Stop after call 1 finished: on resume, call 1 gets its real output and
+    only call 2 is reported as interrupted."""
+    state_dir = tmp_path / "session"
+    workspace = tmp_path / "run"
+    workspace.mkdir()
+    client = _mock_llm_client([_TWO_BASH_CALLS, "<answer>ok</answer>"])
+    agent, sandbox = await _build_bash_agent(
+        workspace, client, state_dir, ApprovalPolicy.AUTO_APPROVE
+    )
+    try:
+        stream = agent.run_stream("run both")
+        async for evt in stream:
+            props = getattr(evt, "additional_properties", None) or {}
+            if props.get("type") == "tool_result":
+                break  # user hits Stop after the first call returned
+        await stream.aclose()
+
+        agent, _ = await _build_bash_agent(
+            workspace, client, state_dir, ApprovalPolicy.AUTO_APPROVE
+        )
+        async for _ in agent.run_stream("what happened?"):
+            pass
+    finally:
+        await sandbox.__aexit__(None, None, None)
+
+    response = _next_turn_tool_response(client)
+    first, second = response.split("</tool_response>")[:2]
+    assert "first-ran" in first
+    assert "interrupted" not in first
+    assert "previous `bash` call was interrupted" in second

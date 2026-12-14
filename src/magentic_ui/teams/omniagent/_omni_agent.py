@@ -197,6 +197,13 @@ class OmniAgent:
         )
         self._loaded_state: dict[str, Any] = {}
 
+        # Results of the tool-call batch currently being executed, one
+        # entry per ``<tool_call>`` block in order. Persisted with the
+        # state so that if the batch ends early (user denial, policy
+        # DENY, Stop), the next turn can report what actually ran
+        # instead of claiming every call was interrupted.
+        self._batch_results: list[str] = []
+
     # ------------------------------------------------------------------
     # Public properties for tool execute functions
     # ------------------------------------------------------------------
@@ -372,6 +379,8 @@ class OmniAgent:
                     if thinking_started_at is not None:
                         thinking_seconds = round(time.monotonic() - thinking_started_at)
             pending = []
+            # The previous batch's results are now part of the history.
+            self._batch_results = []
 
             # --- Drain any compaction events triggered by this round ---
             async for evt in chat.maybe_compact():
@@ -452,6 +461,7 @@ class OmniAgent:
             # the remaining calls (state changed). Hard verdicts (DENY, user
             # "no") still terminate the run.
             results: list[str] = []
+            self._batch_results = results
             user_stopped_any_subagent = False
 
             for block in parsed.tool_call_blocks:
@@ -525,6 +535,13 @@ class OmniAgent:
 
                 if approval_result.verdict == CommandVerdict.DENY:
                     logger.info("Tool %s denied by policy", tool_name)
+                    await self._end_batch_early(
+                        results,
+                        len(parsed.tool_call_blocks),
+                        f"The `{tool_name}` call was blocked by policy and "
+                        f"was not executed: "
+                        f"{approval_result.reason or 'This action is not allowed.'}",
+                    )
                     yield StreamUpdate(
                         additional_properties=dict(
                             system_props(
@@ -563,6 +580,12 @@ class OmniAgent:
                         approval_status = ApprovalStatus.AUTO_SESSION
                     elif normalized in ("no", "deny"):
                         logger.info("User denied tool %s", tool_name)
+                        await self._end_batch_early(
+                            results,
+                            len(parsed.tool_call_blocks),
+                            f"The user denied the `{tool_name}` call. "
+                            f"It was not executed.",
+                        )
                         yield StreamUpdate(
                             additional_properties=dict(
                                 system_props(
@@ -740,6 +763,9 @@ class OmniAgent:
                     else tool_result
                 )
                 results.append(model_result.strip())
+                # Persist the completed call so a Stop later in the batch
+                # doesn't lose the fact that this call already ran.
+                await self._save_state()
 
                 # Yield tool result event
                 yield StreamUpdate(
@@ -790,6 +816,23 @@ class OmniAgent:
                 yield request
                 user_response = await future
                 pending.append(user_msg(user_response))
+
+    async def _end_batch_early(
+        self, results: list[str], n_blocks: int, reason: str
+    ) -> None:
+        """Record why the batch stopped and persist the partial results.
+
+        ``results`` already holds one entry per block that ran. The
+        block that stopped the batch gets ``reason``; any later blocks
+        are marked as skipped. The next turn closes the orphaned
+        tool_call with these entries (see :meth:`_close_orphan_tool_call`).
+        """
+        results.append(reason)
+        while len(results) < n_blocks:
+            results.append(
+                "Not executed: an earlier call in this batch was not allowed."
+            )
+        await self._save_state()
 
     # ------------------------------------------------------------------
     # Final answer generation
@@ -869,10 +912,22 @@ class OmniAgent:
             scroll_count = viewport.get("scroll_count")
             if isinstance(scroll_count, int):
                 self._viewport.scroll_count = scroll_count
+        batch_raw = loaded.get("batch_results")
+        if isinstance(batch_raw, list):
+            batch = cast(list[Any], batch_raw)
+            if all(isinstance(r, str) for r in batch):
+                self._batch_results = cast(list[str], batch)
         return True
 
     async def _close_orphan_tool_call(self, chat: OmniResponses) -> Message | None:
-        """Build a synthetic tool_response for an unanswered tool_call, or None."""
+        """Build a synthetic tool_response for an unanswered tool_call, or None.
+
+        Blocks that finished before the batch ended (recorded in
+        ``self._batch_results``) get their real result; only the rest get
+        a synthetic "interrupted" response.
+        """
+        recorded = self._batch_results
+        self._batch_results = []
         messages = chat.messages
         if not messages:
             return None
@@ -890,7 +945,10 @@ class OmniAgent:
             return None
 
         parts: list[str] = []
-        for block in parsed.tool_call_blocks:
+        for idx, block in enumerate(parsed.tool_call_blocks):
+            if idx < len(recorded):
+                parts.append(f"<tool_response>{recorded[idx].strip()}</tool_response>")
+                continue
             if isinstance(block, ParseError):
                 parts.append(
                     "<tool_response>Previous tool call could not be parsed "
@@ -936,6 +994,7 @@ class OmniAgent:
             "current_line": self._viewport.current_line,
             "scroll_count": self._viewport.scroll_count,
         }
+        payload["batch_results"] = list(self._batch_results)
         await asyncio.to_thread(write_state, self._state_path, payload)
 
     async def close(self) -> None:
